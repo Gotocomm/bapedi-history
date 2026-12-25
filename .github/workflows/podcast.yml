@@ -7,50 +7,46 @@ permissions:
   contents: read
 concurrency:
   group: bapedi-pages
-  cancel-in-progress: false
+  cancel-in-progress: true
 jobs:
-  build:
+  pronunciation:
     runs-on: ubuntu-latest
-    timeout-minutes: 45
+    timeout-minutes: 15
+    permissions: {}
     steps:
-      - uses: actions/checkout@v5
-        with:
-          fetch-depth: 0
-          persist-credentials: false
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - uses: actions/cache@v4
-        with:
-          path: speech-cache
-          key: leah-v2-${{ hashFiles('index.html', '.github/workflows/podcast.yml') }}
-          restore-keys: leah-v2-
-      - run: pip install 'edge-tts>=7.2,<8' mutagen imageio-ffmpeg Pillow
-      - name: Narrate and validate all episodes
+      - name: Compare opening sounds and voice samples
         run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install 'transformers>=4.53,<5' 'edge-tts>=7.2,<8' imageio-ffmpeg
           python - <<'PY'
-          from pathlib import Path
-          import asyncio, edge_tts, json, re, hashlib, shutil, subprocess, io, base64
-          import xml.etree.ElementTree as ET
-          from email.utils import formatdate
-          from PIL import Image, ImageDraw, ImageFont
-          from mutagen.mp3 import MP3
+          import asyncio, edge_tts, subprocess, json, urllib.request, torch, numpy as np
           from imageio_ffmpeg import get_ffmpeg_exe
-          
-          html = Path('index.html').read_text()
-          def data(name):
-              return json.JSONDecoder().raw_decode(html.split('const '+name+'=',1)[1].lstrip())[0]
-          series, scripts = data('series'), data('scripts')
-          titles = series['titles']
-          chapters = [series['story']] + [[p for b in e['beats'] for p in b['p']] for e in scripts]
-          assert len(titles) == len(chapters) == 12
-          out = Path('_site')
-          cache = Path('speech-cache')
-          cache.mkdir(exist_ok=True)
-          (out/'audio').mkdir(parents=True,exist_ok=True)
-          voice = 'en-ZA-LeahNeural'
-          # Speech aliases only. Retain the originals in transcripts, tags and RSS.
-          lexicon = dict(line.lower().split(' ',1) for line in '''Bapedi bah-peh-dee
+          from transformers import Wav2Vec2ForCTC, Wav2Vec2FeatureExtractor
+          from huggingface_hub import hf_hub_download
+          model = 'facebook/wav2vec2-lv-60-espeak-cv-ft'
+          net = Wav2Vec2ForCTC.from_pretrained(model).eval()
+          proc = Wav2Vec2FeatureExtractor.from_pretrained(model)
+          vocab = {v:k for k,v in json.load(open(hf_hub_download(model,'vocab.json'))).items()}
+          def phones(path):
+              x = subprocess.check_output([get_ffmpeg_exe(),'-loglevel','error','-i',path,'-t','12','-ac','1','-ar','16000','-f','f32le','-'])
+              inputs = proc(np.frombuffer(x,dtype='float32'),sampling_rate=16000,return_tensors='pt')
+              with torch.no_grad(): ids = net(**inputs).logits.argmax(-1)[0].unique_consecutive().tolist()
+              print('Phones',path,''.join(vocab.get(i,'?') for i in ids if i != net.config.pad_token_id),flush=True)
+          samples = {
+              'ba':'Ba-peh-dee. Episode one. Before we were called Ba-peh-dee. The Ba-peh-dee.',
+              'bah':'Bah-peh-dee. Episode one. Before we were called Bah-peh-dee. The Bah-peh-dee.',
+              'bap':'Bapeddy. Episode one. Before we were called Bapeddy. The Bapeddy.',
+              'ped':'Ba-peddy. Episode one. Before we were called Ba-peddy. The Ba-peddy.',
+              'muh':'What it means to be muh-pay-dee today. A muh-pay-dee is one person. I am muh-pay-dee.',
+              'paydee':'What it means to be muh-paydee today. A muh-paydee is one person. I am muh-paydee.',
+              'pay':'What it means to be muh pay dee today. A muh pay dee is one person. I am muh pay dee.',
+              'mu':'What it means to be muhpAYdee today. A muhpAYdee is one person. I am muhpAYdee.',
+              'mo':'What it means to be Mopedi today. A Mopedi is one person. I am Mopedi.',
+          }
+          terms = [l.split(' ',1) for l in '''Bapedi bah-peh-dee
           Mopedi muh-pay-dee
           Sepedi seh-peh-dee
           Bopedi boh-peh-dee
@@ -125,135 +121,11 @@ jobs:
           lapa lah-pah
           magadi mah-ghah-dee
           ngaka ngah-kah
-          tau tao'''.splitlines())
-          pattern = re.compile(r'\b(?:'+'|'.join(map(re.escape,sorted(lexicon,key=len,reverse=True)))+r')\b', re.I)
-          def spoken(s):
-              return pattern.sub(lambda m:lexicon[m[0].lower()],s)
-          assert spoken('Bapedi, Mopedi') == 'bah-peh-dee, muh-pay-dee'
-          assert spoken("Sekhukhune's") == lexicon['sekhukhune']+"'s"
-          for n, chapter in enumerate(chapters):
-              matches = pattern.findall(' '.join(['Bapedi',titles[n],*chapter]))
-              print('Speech check',n+1,len(matches),sorted(set(matches)),flush=True)
-          limit = asyncio.Semaphore(3)
-          async def speak(i):
-              words = [f'Bapedi. Episode {i+1}. {titles[i]}.'] + chapters[i]
-              words = [spoken(p) for p in words]
-              text = '\n\n'.join(words)
-              assert len(text.split()) > 800
-              key = hashlib.sha256((voice+text).encode()).hexdigest()
-              saved = cache/(key+'.mp3')
-              dest = out/f'audio/{i+1:02}.mp3'
-              async with limit:
-                  if not saved.exists():
-                      parts = ['']
-                      for p in words:
-                          if len(parts[-1])+len(p)>2800 and parts[-1]:
-                              parts.append('')
-                          parts[-1] += p+'\n\n'
-                      raw = Path(f'{i}.mp3')
-                      chunk = Path(f'{i}-chunk.mp3')
-                      with raw.open('wb') as stream:
-                          for n, part in enumerate(parts):
-                              for attempt in range(5):
-                                  try:
-                                      await edge_tts.Communicate(part,voice).save(str(chunk))
-                                      assert MP3(chunk).info.length > len(part.split())*.20
-                                      break
-                                  except Exception as exc:
-                                      print(i+1,n+1,str(exc)[:65],flush=True)
-                                      if attempt==4: raise
-                                      await asyncio.sleep(2**attempt)
-                              stream.write(chunk.read_bytes())
-                      await asyncio.to_thread(subprocess.run,[get_ffmpeg_exe(),'-loglevel','error','-y','-i',str(raw),'-ar','24000','-ac','1','-b:a','48k','-metadata','title='+titles[i],'-metadata','album=Bapedi',str(saved)],check=True)
-                  duration = round(MP3(saved).info.length)
-                  assert len(text.split())*.22 < duration < len(text.split())*.95
-                  shutil.copyfile(saved,dest)
-                  print('Verified',i+1,voice,duration,'seconds',flush=True)
-                  return duration
-          async def render():
-              return await asyncio.gather(*(speak(i) for i in range(len(titles))))
-          lengths = asyncio.run(render())
-          base = 'https://gotocomm.github.io/bapedi-history/'
-          image = Image.open(io.BytesIO(base64.b64decode(re.search(r'data:image/jpeg;base64,([A-Za-z0-9+/=]+)',html)[1]))).convert('RGB')
-          w,h = image.size
-          image = image.crop((w-h,0,w,h)).resize((1400,1400))
-          ImageDraw.Draw(image).text((700,1150),'Bapedi',font=ImageFont.truetype('DejaVuSerif.ttf',220),anchor='mm',fill='#fff4de',stroke_width=2,stroke_fill='#311c12')
-          image.save(out/'cover.jpg',quality=92)
-          rss = ET.Element('rss',{'version':'2.0','xmlns:itunes':'http://www.itunes.com/dtds/podcast-1.0.dtd','xmlns:atom':'http://www.w3.org/2005/Atom'})
-          add = ET.SubElement
-          channel = add(rss,'channel')
-          for k,v in {'title':'Bapedi History','description':'A history of the Bapedi people in twelve episodes. AI narration in South African English.','language':'en-ZA','link':base,'itunes:author':'GoTo Communications','itunes:explicit':'false','itunes:type':'serial'}.items(): add(channel,k).text=v
-          add(channel,'atom:link',href=base+'feed.xml',rel='self',type='application/rss+xml')
-          add(channel,'itunes:image',href=base+'cover.jpg')
-          add(channel,'itunes:category',text='History')
-          epoch=int(subprocess.check_output(['git','log','-1','--format=%ct','--','index.html']))
-          for i,title in enumerate(titles):
-              item=add(channel,'item')
-              path=f'audio/{i+1:02}.mp3'
-              add(item,'title').text=title
-              add(item,'description').text=chapters[i][0]+' Narrated by an AI voice.'
-              add(item,'link').text=base+f'#episode-{i+1}'
-              add(item,'guid',isPermaLink='false').text=base+path
-              add(item,'pubDate').text=formatdate(epoch-12+i,usegmt=True)
-              add(item,'itunes:episode').text=str(i+1)
-              add(item,'itunes:duration').text=str(lengths[i])
-              add(item,'enclosure',url=base+path+'?v=2',length=str((out/path).stat().st_size),type='audio/mpeg')
-          ET.ElementTree(rss).write(out/'feed.xml',encoding='utf-8',xml_declaration=True)
-          assert len(ET.parse(out/'feed.xml').findall('.//enclosure'))==12
-          if Path('player.js').exists():
-              (out/'player.js').write_text(Path('player.js').read_text().replace("+'.mp3';", "+'.mp3?v=2';", 1))
-              html=html.replace('</head>','<link rel="alternate" type="application/rss+xml" href="feed.xml"></head>')
-              html=html.replace('</body>',f'<script>window.audioDurations={lengths}</script><script src="player.js?v=2"></script></body>')
-              assert 'window.audioDurations=' in html
-          (out/'index.html').write_text(html)
-          PY
-      - uses: actions/upload-pages-artifact@v4
-        with:
-          path: _site
-  deploy:
-    if: github.ref == 'refs/heads/main'
-    needs: build
-    runs-on: ubuntu-latest
-    permissions:
-      pages: write
-      id-token: write
-    environment:
-      name: github-pages
-      url: ${{ steps.deployment.outputs.page_url }}
-    steps:
-      - uses: actions/deploy-pages@v4
-        id: deployment
-  pronunciation:
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
-    permissions: {}
-    steps:
-      - uses: actions/setup-python@v6
-        with:
-          python-version: '3.12'
-      - name: Compare opening sounds and voice samples
-        run: |
-          pip install torch --index-url https://download.pytorch.org/whl/cpu
-          pip install 'transformers>=4.53,<5' 'edge-tts>=7.2,<8' imageio-ffmpeg
-          python - <<'PY'
-          import asyncio, edge_tts, subprocess, json, urllib.request, torch, numpy as np
-          from imageio_ffmpeg import get_ffmpeg_exe
-          from transformers import Wav2Vec2ForCTC, Wav2Vec2FeatureExtractor
-          from huggingface_hub import hf_hub_download
-          model = 'facebook/wav2vec2-lv-60-espeak-cv-ft'
-          net = Wav2Vec2ForCTC.from_pretrained(model).eval()
-          proc = Wav2Vec2FeatureExtractor.from_pretrained(model)
-          vocab = {v:k for k,v in json.load(open(hf_hub_download(model,'vocab.json'))).items()}
-          def phones(path):
-              x = subprocess.check_output([get_ffmpeg_exe(),'-loglevel','error','-i',path,'-t','12','-ac','1','-ar','16000','-f','f32le','-'])
-              inputs = proc(np.frombuffer(x,dtype='float32'),sampling_rate=16000,return_tensors='pt')
-              with torch.no_grad(): ids = net(**inputs).logits.argmax(-1)[0].unique_consecutive().tolist()
-              print('Phones',path,''.join(vocab.get(i,'?') for i in ids if i != net.config.pad_token_id),flush=True)
-          for name,sample in [('preferred','The bah-peh-dee. A muh-pay-dee. Seh-peh-dee. Seh-koo-koo-neh. Seh-kwah-tee. Too-lah-reh.'),('alternative','The bah-peddy. A muh-paydee. Seh-peddy. Seh kookoo neh. Seh kwah tee. Too lah reh.'),('baseline','The Bapedi. A Mopedi. Sepedi. Sekhukhune. Sekwati. Thulare.')]:
+          tau tao'''.splitlines()]
+          for i in range(0,len(terms),4):
+              group=terms[i:i+4]
+              samples['_'.join(k for k,v in group)] = '. '.join(v for k,v in group)+'.'
+          for name,sample in samples.items():
               asyncio.run(edge_tts.Communicate(sample,'en-ZA-LeahNeural').save(name+'.mp3'))
               phones(name+'.mp3')
-          for n in range(1,13):
-              with urllib.request.urlopen(f'https://gotocomm.github.io/bapedi-history/audio/{n:02}.mp3',timeout=25) as f:
-                  open(f'{n}.mp3','wb').write(f.read(90000))
-              phones(f'{n}.mp3')
           PY
