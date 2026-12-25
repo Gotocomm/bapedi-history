@@ -1,0 +1,139 @@
+name: Bapedi podcast
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  group: bapedi-pages
+  cancel-in-progress: false
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - uses: actions/cache@v4
+        with:
+          path: speech-cache
+          key: leah-v1-${{ hashFiles('index.html') }}
+          restore-keys: leah-v1-
+      - run: pip install 'edge-tts>=7.2,<8' mutagen imageio-ffmpeg Pillow
+      - name: Narrate and validate all episodes
+        run: |
+          python - <<'PY'
+          from pathlib import Path
+          import asyncio, edge_tts, json, re, hashlib, shutil, subprocess, io, base64
+          import xml.etree.ElementTree as ET
+          from email.utils import formatdate
+          from PIL import Image, ImageDraw, ImageFont
+          from mutagen.mp3 import MP3
+          from imageio_ffmpeg import get_ffmpeg_exe
+          
+          html = Path('index.html').read_text()
+          def data(name):
+              return json.JSONDecoder().raw_decode(html.split('const '+name+'=',1)[1].lstrip())[0]
+          series, scripts = data('series'), data('scripts')
+          titles = series['titles']
+          chapters = [series['story']] + [[p for b in e['beats'] for p in b['p']] for e in scripts]
+          assert len(titles) == len(chapters) == 12
+          out = Path('_site')
+          cache = Path('speech-cache')
+          cache.mkdir(exist_ok=True)
+          (out/'audio').mkdir(parents=True,exist_ok=True)
+          voice = 'en-ZA-LeahNeural'
+          limit = asyncio.Semaphore(3)
+          async def speak(i):
+              words = [f'Bapedi. Episode {i+1}. {titles[i]}.'] + chapters[i]
+              text = '\n\n'.join(words)
+              assert len(text.split()) > 800
+              key = hashlib.sha256((voice+text).encode()).hexdigest()
+              saved = cache/(key+'.mp3')
+              dest = out/f'audio/{i+1:02}.mp3'
+              async with limit:
+                  if not saved.exists():
+                      parts = ['']
+                      for p in words:
+                          if len(parts[-1])+len(p)>2800 and parts[-1]:
+                              parts.append('')
+                          parts[-1] += p+'\n\n'
+                      raw = Path(f'{i}.mp3')
+                      chunk = Path(f'{i}-chunk.mp3')
+                      with raw.open('wb') as stream:
+                          for n, part in enumerate(parts):
+                              for attempt in range(5):
+                                  try:
+                                      await edge_tts.Communicate(part,voice).save(str(chunk))
+                                      assert MP3(chunk).info.length > len(part.split())*.20
+                                      break
+                                  except Exception as exc:
+                                      print(i+1,n+1,str(exc)[:65],flush=True)
+                                      if attempt==4: raise
+                                      await asyncio.sleep(2**attempt)
+                              stream.write(chunk.read_bytes())
+                      await asyncio.to_thread(subprocess.run,[get_ffmpeg_exe(),'-loglevel','error','-y','-i',str(raw),'-ar','24000','-ac','1','-b:a','48k','-metadata','title='+titles[i],'-metadata','album=Bapedi',str(saved)],check=True)
+                  duration = round(MP3(saved).info.length)
+                  assert len(text.split())*.22 < duration < len(text.split())*.95
+                  shutil.copyfile(saved,dest)
+                  print('Verified',i+1,voice,duration,'seconds',flush=True)
+                  return duration
+          async def render():
+              return await asyncio.gather(*(speak(i) for i in range(len(titles))))
+          lengths = asyncio.run(render())
+          base = 'https://gotocomm.github.io/bapedi-history/'
+          image = Image.open(io.BytesIO(base64.b64decode(re.search(r'data:image/jpeg;base64,([A-Za-z0-9+/=]+)',html)[1]))).convert('RGB')
+          w,h = image.size
+          image = image.crop((w-h,0,w,h)).resize((1400,1400))
+          ImageDraw.Draw(image).text((700,1150),'Bapedi',font=ImageFont.truetype('DejaVuSerif.ttf',220),anchor='mm',fill='#fff4de',stroke_width=2,stroke_fill='#311c12')
+          image.save(out/'cover.jpg',quality=92)
+          rss = ET.Element('rss',{'version':'2.0','xmlns:itunes':'http://www.itunes.com/dtds/podcast-1.0.dtd','xmlns:atom':'http://www.w3.org/2005/Atom'})
+          add = ET.SubElement
+          channel = add(rss,'channel')
+          for k,v in {'title':'Bapedi History','description':'A history of the Bapedi people in twelve episodes. AI narration in South African English.','language':'en-ZA','link':base,'itunes:author':'GoTo Communications','itunes:explicit':'false','itunes:type':'serial'}.items(): add(channel,k).text=v
+          add(channel,'atom:link',href=base+'feed.xml',rel='self',type='application/rss+xml')
+          add(channel,'itunes:image',href=base+'cover.jpg')
+          add(channel,'itunes:category',text='History')
+          epoch=int(subprocess.check_output(['git','log','-1','--format=%ct','--','index.html']))
+          for i,title in enumerate(titles):
+              item=add(channel,'item')
+              path=f'audio/{i+1:02}.mp3'
+              add(item,'title').text=title
+              add(item,'description').text=chapters[i][0]+' Narrated by an AI voice.'
+              add(item,'link').text=base+f'#episode-{i+1}'
+              add(item,'guid',isPermaLink='false').text=base+path
+              add(item,'pubDate').text=formatdate(epoch-12+i,usegmt=True)
+              add(item,'itunes:episode').text=str(i+1)
+              add(item,'itunes:duration').text=str(lengths[i])
+              add(item,'enclosure',url=base+path,length=str((out/path).stat().st_size),type='audio/mpeg')
+          ET.ElementTree(rss).write(out/'feed.xml',encoding='utf-8',xml_declaration=True)
+          assert len(ET.parse(out/'feed.xml').findall('.//enclosure'))==12
+          if Path('player.js').exists():
+              shutil.copyfile('player.js',out/'player.js')
+              html=html.replace('</head>','<link rel="alternate" type="application/rss+xml" href="feed.xml"></head>')
+              html=html.replace('</body>',f'<script>window.audioDurations={lengths}</script><script src="player.js"></script></body>')
+              assert 'window.audioDurations=' in html
+          (out/'index.html').write_text(html)
+          PY
+      - uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+  deploy:
+    if: github.ref == 'refs/heads/main'
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/deploy-pages@v4
+        id: deployment
