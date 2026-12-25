@@ -23,8 +23,8 @@ jobs:
       - uses: actions/cache@v4
         with:
           path: speech-cache
-          key: leah-v1-${{ hashFiles('index.html') }}
-          restore-keys: leah-v1-
+          key: leah-v2-${{ hashFiles('index.html', '.github/workflows/podcast.yml') }}
+          restore-keys: leah-v2-
       - run: pip install 'edge-tts>=7.2,<8' mutagen imageio-ffmpeg Pillow
       - name: Narrate and validate all episodes
         run: |
@@ -49,9 +49,95 @@ jobs:
           cache.mkdir(exist_ok=True)
           (out/'audio').mkdir(parents=True,exist_ok=True)
           voice = 'en-ZA-LeahNeural'
+          # Speech aliases only. Retain the originals in transcripts, tags and RSS.
+          lexicon = dict(line.lower().split(' ',1) for line in '''Bapedi bah-peh-dee
+          Mopedi muh-pay-dee
+          Sepedi seh-peh-dee
+          Bopedi boh-peh-dee
+          Pedi peh-dee
+          Bakgaga bah-khah-ghah
+          Bakgatla bah-khah-tlah
+          Bakone bah-koh-neh
+          Baroka bah-roh-kah
+          Batau bah-tao
+          Bokoni boh-koh-nee
+          Boshielo boh-shee-eh-loh
+          Botshabelo boh-tshah-beh-loh
+          Diale dee-ah-leh
+          Dinkoanyane deen-kwah-nyah-neh
+          Dinkwanyane deen-kwah-nyah-neh
+          Ditsong dee-tsong
+          Dsjate jah-teh
+          Tjate jah-teh
+          Fetakgomo feh-tah-khoh-moh
+          Kgadi khah-dee
+          Kgaphola khah-poh-lah
+          Kgoro khoh-roh
+          Khudutamaga koo-doo-tah-mah-ghah
+          Leboa leh-boh-ah
+          Lebowa leh-boh-wah
+          Lekgoathi leh-khwah-tee
+          Lellelateng leh-leh-lah-teng
+          Leolo leh-oh-loh
+          Lepelle leh-peh-leh
+          Mafefe mah-feh-feh
+          Mampuru mahm-poo-roo
+          Manganeng mah-ngah-neng
+          Mankopodi mahn-koh-poh-dee
+          Manoge mah-noh-gheh
+          Marishane mah-ree-shah-neh
+          Maroteng mah-roh-teng
+          Mathobele mah-toh-beh-leh
+          Matsema mah-tseh-mah
+          Mohlaletse moh-hlah-leh-tseh
+          Morwamotshe moh-rwah-moh-tsheh
+          Mosega moh-seh-ghah
+          Motsha moh-tshah
+          Mphanama mm-pah-nah-mah
+          Nkadimeng nkah-dee-meng
+          Noko noh-koh
+          Phiring pee-reeng
+          Phokwane poh-kwah-neh
+          Pitje pee-jeh
+          Polokwane poh-loh-kwah-neh
+          Sebatakgomo seh-bah-tah-khoh-moh
+          Sekhukhune seh-koo-koo-neh
+          Sekhukhuneland seh-koo-koo-neh land
+          Sekibakiba seh-kee-bah-kee-bah
+          Sekopa seh-koh-pah
+          Sekwati seh-kwah-tee
+          Selobedu seh-loh-beh-doo
+          Sepulana seh-poo-lah-nah
+          Sesotho seh-soo-too
+          Sotho soo-too
+          Setswana seh-tswah-nah
+          Tswana tswah-nah
+          Tabane tah-bah-neh
+          Thaba tah-bah
+          Thobele toh-beh-leh
+          Thulare too-lah-reh
+          Tubatse too-bah-tseh
+          bohadi boh-hah-dee
+          dikgoro dee-khoh-roh
+          direto dee-reh-toh
+          kiba kee-bah
+          kwena kweh-nah
+          lapa lah-pah
+          magadi mah-ghah-dee
+          ngaka ngah-kah
+          tau tao'''.splitlines())
+          pattern = re.compile(r'\b(?:'+'|'.join(map(re.escape,sorted(lexicon,key=len,reverse=True)))+r')\b', re.I)
+          def spoken(s):
+              return pattern.sub(lambda m:lexicon[m[0].lower()],s)
+          assert spoken('Bapedi, Mopedi') == 'bah-peh-dee, muh-pay-dee'
+          assert spoken("Sekhukhune's") == lexicon['sekhukhune']+"'s"
+          for n, chapter in enumerate(chapters):
+              matches = pattern.findall(' '.join(['Bapedi',titles[n],*chapter]))
+              print('Speech check',n+1,len(matches),sorted(set(matches)),flush=True)
           limit = asyncio.Semaphore(3)
           async def speak(i):
               words = [f'Bapedi. Episode {i+1}. {titles[i]}.'] + chapters[i]
+              words = [spoken(p) for p in words]
               text = '\n\n'.join(words)
               assert len(text.split()) > 800
               key = hashlib.sha256((voice+text).encode()).hexdigest()
@@ -111,13 +197,13 @@ jobs:
               add(item,'pubDate').text=formatdate(epoch-12+i,usegmt=True)
               add(item,'itunes:episode').text=str(i+1)
               add(item,'itunes:duration').text=str(lengths[i])
-              add(item,'enclosure',url=base+path,length=str((out/path).stat().st_size),type='audio/mpeg')
+              add(item,'enclosure',url=base+path+'?v=2',length=str((out/path).stat().st_size),type='audio/mpeg')
           ET.ElementTree(rss).write(out/'feed.xml',encoding='utf-8',xml_declaration=True)
           assert len(ET.parse(out/'feed.xml').findall('.//enclosure'))==12
           if Path('player.js').exists():
-              shutil.copyfile('player.js',out/'player.js')
+              (out/'player.js').write_text(Path('player.js').read_text().replace("+'.mp3';", "+'.mp3?v=2';", 1))
               html=html.replace('</head>','<link rel="alternate" type="application/rss+xml" href="feed.xml"></head>')
-              html=html.replace('</body>',f'<script>window.audioDurations={lengths}</script><script src="player.js"></script></body>')
+              html=html.replace('</body>',f'<script>window.audioDurations={lengths}</script><script src="player.js?v=2"></script></body>')
               assert 'window.audioDurations=' in html
           (out/'index.html').write_text(html)
           PY
@@ -137,3 +223,37 @@ jobs:
     steps:
       - uses: actions/deploy-pages@v4
         id: deployment
+  pronunciation:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions: {}
+    steps:
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Compare opening sounds and voice samples
+        run: |
+          pip install torch --index-url https://download.pytorch.org/whl/cpu
+          pip install 'transformers>=4.53,<5' 'edge-tts>=7.2,<8' imageio-ffmpeg
+          python - <<'PY'
+          import asyncio, edge_tts, subprocess, json, urllib.request, torch, numpy as np
+          from imageio_ffmpeg import get_ffmpeg_exe
+          from transformers import Wav2Vec2ForCTC, Wav2Vec2FeatureExtractor
+          from huggingface_hub import hf_hub_download
+          model = 'facebook/wav2vec2-lv-60-espeak-cv-ft'
+          net = Wav2Vec2ForCTC.from_pretrained(model).eval()
+          proc = Wav2Vec2FeatureExtractor.from_pretrained(model)
+          vocab = {v:k for k,v in json.load(open(hf_hub_download(model,'vocab.json'))).items()}
+          def phones(path):
+              x = subprocess.check_output([get_ffmpeg_exe(),'-loglevel','error','-i',path,'-t','12','-ac','1','-ar','16000','-f','f32le','-'])
+              inputs = proc(np.frombuffer(x,dtype='float32'),sampling_rate=16000,return_tensors='pt')
+              with torch.no_grad(): ids = net(**inputs).logits.argmax(-1)[0].unique_consecutive().tolist()
+              print('Phones',path,''.join(vocab.get(i,'?') for i in ids if i != net.config.pad_token_id),flush=True)
+          for name,sample in [('preferred','The bah-peh-dee. A muh-pay-dee. Seh-peh-dee. Seh-koo-koo-neh. Seh-kwah-tee. Too-lah-reh.'),('alternative','The bah-peddy. A muh-paydee. Seh-peddy. Seh kookoo neh. Seh kwah tee. Too lah reh.'),('baseline','The Bapedi. A Mopedi. Sepedi. Sekhukhune. Sekwati. Thulare.')]:
+              asyncio.run(edge_tts.Communicate(sample,'en-ZA-LeahNeural').save(name+'.mp3'))
+              phones(name+'.mp3')
+          for n in range(1,13):
+              with urllib.request.urlopen(f'https://gotocomm.github.io/bapedi-history/audio/{n:02}.mp3',timeout=25) as f:
+                  open(f'{n}.mp3','wb').write(f.read(90000))
+              phones(f'{n}.mp3')
+          PY
