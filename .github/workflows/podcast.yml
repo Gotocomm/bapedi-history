@@ -27,6 +27,8 @@ jobs:
           restore-keys: leah-v2-
       - run: pip install 'edge-tts>=7.2,<8' mutagen imageio-ffmpeg Pillow
       - name: Narrate and validate all episodes
+        env:
+          PUBLIC_PODCAST_EMAIL: ${{ vars.PUBLIC_PODCAST_EMAIL }}
         run: |
           python - <<'PY'
           from pathlib import Path
@@ -43,14 +45,14 @@ jobs:
           series, scripts = data('series'), data('scripts')
           titles = series['titles']
           chapters = [series['story']] + [[p for b in e['beats'] for p in b['p']] for e in scripts]
-          assert len(titles) == len(chapters) == 12
+          assert len(titles) == len(chapters) >= 12
           out = Path('_site')
           cache = Path('speech-cache')
           cache.mkdir(exist_ok=True)
           (out/'audio').mkdir(parents=True,exist_ok=True)
           voice = 'en-ZA-LeahNeural'
           # Speech aliases only. Retain the originals in transcripts, tags and RSS.
-          lexicon = dict(line.lower().split(' ',1) for line in '''Bapedi ba-peh-dee
+          lexicon = dict(line.lower().split(' ',1) for line in '''Bapedi bah-peh-dee
           Mopedi muh-paydee
           Sepedi sehpeh-dee
           Bopedi boh-peh-dee
@@ -130,7 +132,7 @@ jobs:
           pattern = re.compile(r'\b(?:'+'|'.join(map(re.escape,sorted(lexicon,key=len,reverse=True)))+r')\b', re.I)
           def spoken(s):
               return pattern.sub(lambda m:lexicon[m[0].lower()],s)
-          assert spoken('Bapedi, Mopedi') == 'ba-peh-dee, muh-paydee'
+          assert spoken('Bapedi, Mopedi') == 'bah-peh-dee, muh-paydee'
           assert spoken("Sekhukhune's") == lexicon['sekhukhune']+"'s"
           for n, chapter in enumerate(chapters):
               matches = pattern.findall(' '.join(['Bapedi',titles[n],*chapter]))
@@ -183,11 +185,17 @@ jobs:
           rss = ET.Element('rss',{'version':'2.0','xmlns:itunes':'http://www.itunes.com/dtds/podcast-1.0.dtd','xmlns:atom':'http://www.w3.org/2005/Atom'})
           add = ET.SubElement
           channel = add(rss,'channel')
-          for k,v in {'title':'Bapedi History','description':'A history of the Bapedi people in twelve episodes. AI narration in South African English.','language':'en-ZA','link':base,'itunes:author':'GoTo Communications','itunes:explicit':'false','itunes:type':'serial'}.items(): add(channel,k).text=v
+          for k,v in {'title':'Bapedi History','description':'A history of the Bapedi people in a growing documentary series. AI narration in South African English.','language':'en-ZA','link':base,'itunes:author':'GoTo Communications','itunes:explicit':'false','itunes:type':'serial'}.items(): add(channel,k).text=v
           add(channel,'atom:link',href=base+'feed.xml',rel='self',type='application/rss+xml')
           add(channel,'itunes:image',href=base+'cover.jpg')
           add(channel,'itunes:category',text='History')
-          epoch=int(subprocess.check_output(['git','log','-1','--format=%ct','--','index.html']))
+          epoch=int(subprocess.check_output(['git','log','--reverse','--format=%ct','--','index.html']).splitlines()[0])
+          import os
+          address=os.getenv('PUBLIC_PODCAST_EMAIL','').strip()
+          if address:
+              owner=add(channel,'itunes:owner')
+              add(owner,'itunes:name').text='GoTo Communications'
+              add(owner,'itunes:email').text=address
           for i,title in enumerate(titles):
               item=add(channel,'item')
               path=f'audio/{i+1:02}.mp3'
@@ -195,21 +203,22 @@ jobs:
               add(item,'description').text=chapters[i][0]+' Narrated by an AI voice.'
               add(item,'link').text=base+f'#episode-{i+1}'
               add(item,'guid',isPermaLink='false').text=base+path
-              add(item,'pubDate').text=formatdate(epoch-12+i,usegmt=True)
+              add(item,'pubDate').text=formatdate(epoch-12+i if i<12 else int(scripts[i-1]['published_epoch']),usegmt=True)
               add(item,'itunes:episode').text=str(i+1)
               add(item,'itunes:duration').text=str(lengths[i])
-              add(item,'enclosure',url=base+path+'?v=2',length=str((out/path).stat().st_size),type='audio/mpeg')
+              add(item,'enclosure',url=base+path+'?v=3',length=str((out/path).stat().st_size),type='audio/mpeg')
           ET.ElementTree(rss).write(out/'feed.xml',encoding='utf-8',xml_declaration=True)
-          assert len(ET.parse(out/'feed.xml').findall('.//enclosure'))==12
+          assert len(ET.parse(out/'feed.xml').findall('.//enclosure'))==len(titles)
           assert Path('player.js').exists()
           if Path('player.js').exists():
-              (out/'player.js').write_text(Path('player.js').read_text().replace("+'.mp3';", "+'.mp3?v=2';", 1))
+              (out/'player.js').write_text(Path('player.js').read_text().replace("+'.mp3';", "+'.mp3?v=3';", 1).replace('Play all 12 episodes',f'Play all {len(titles)} episodes').replace('All twelve episodes','All episodes'))
+              html=html.replace('12-part documentary series',f'{len(titles)}-part documentary series').replace('i<11?', 'i<series.titles.length-1?').replace('This twelve-part documentary','This documentary')
               html=html.replace('</head>','<link rel="alternate" type="application/rss+xml" href="feed.xml"></head>')
-              html=html.replace('</body>',f'<script>window.audioDurations={lengths}</script><script src="player.js?v=2"></script></body>')
+              html=html.replace('</body>',f'<script>window.audioDurations={lengths}</script><script src="player.js?v=3"></script></body>')
               assert 'window.audioDurations=' in html
           (out/'index.html').write_text(html)
           PY
-      - name: Check sounds in the twelve rendered openings
+      - name: Check sounds in the rendered episode openings
         continue-on-error: true
         timeout-minutes: 8
         run: |
@@ -229,7 +238,7 @@ jobs:
               inputs = proc(np.frombuffer(x,dtype='float32'),sampling_rate=16000,return_tensors='pt')
               with torch.no_grad(): ids = net(**inputs).logits.argmax(-1)[0].unique_consecutive().tolist()
               print('Phones',path,''.join(vocab.get(i,'?') for i in ids if i != net.config.pad_token_id),flush=True)
-          for n in range(1,13):
+          for n in range(1,len(list(__import__('pathlib').Path('_site/audio').glob('*.mp3')))+1):
               phones(f'_site/audio/{n:02}.mp3')
           PY
       - uses: actions/upload-pages-artifact@v4
